@@ -86,3 +86,5 @@ include-package-data = false
 # be at most the newest tag, so it is raised to each new release it lags.
 fallback_version = "2.6.12"
 version_scheme = "scm_version_scheme:floored_guess_next_dev"
+# version tags only: archive/* tags on the same commits are not versions
+git_describe_command = "git describe --dirty --tags --long --match v*"

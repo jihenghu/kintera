@@ -1,9 +1,19 @@
+// C/C++
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+
+// torch
+#include <ATen/Parallel.h>  // at::parallel_for (fused kernels)
+
 // kintera
 #include <kintera/constants.h>
 
 #include <kintera/utils/check_resize.hpp>
 
+#include "../species.hpp"  // nasa9_coeffs_by_name (fused kernels)
 #include "eval_uhs.hpp"
+#include "h2_dissociation_scalar.hpp"  // fused per-cell scalar EOS
 #include "h2_rotation.h"
 #include "log_svp.hpp"
 #include "thermo.hpp"
@@ -41,6 +51,10 @@ void ThermoYImpl::reset() {
   auto const& mu_vec = options->mu();
   inv_mu =
       register_buffer("inv_mu", 1. / torch::tensor(mu_vec, torch::kFloat64));
+
+  // fused-kernel warm-start seeds (empty until the first fused solve)
+  register_buffer("warm_vu", torch::empty({0}, torch::kFloat64));
+  register_buffer("warm_pv", torch::empty({0}, torch::kFloat64));
 
   if (options->verbose()) {
     std::cout << "[ThermoY] species molecular weights (kg/mol): "
@@ -97,10 +111,14 @@ void ThermoYImpl::reset() {
     return std::all_of(v.begin(), v.end(),
                        [](auto const& s) { return s.empty() || s == "null"; });
   };
-  bool cv_const = !options->use_nasa9_cp() && !options->use_h2_cp();
+  // use_h2_dissociation: cv and cz of species 0 depend on (T, c), so both
+  // solves need Newton
+  bool h2diss = options->use_h2_dissociation();
+  bool cv_const = !options->use_nasa9_cp() && !options->use_h2_cp() && !h2diss;
   temp_plan = cv_const && none(options->intEng_R_extra()) ? SolvePlan::exact
                                                           : SolvePlan::newton;
-  pres_plan = none(options->czh()) ? SolvePlan::exact : SolvePlan::newton;
+  pres_plan =
+      none(options->czh()) && !h2diss ? SolvePlan::exact : SolvePlan::newton;
 
   // clone() calls reset(); drop any count copied from the original.
   failures_ = torch::Tensor();
@@ -380,11 +398,51 @@ void ThermoYImpl::_yfrac_to_ivol(torch::Tensor rho, torch::Tensor yfrac,
   out.narrow(-1, 1, ny) = (rho.unsqueeze(-1) * yfrac.permute(vec));
 }
 
-// T +/- step(T) into `out` as m's plan and mode say: PV->T (row 2) subtracts
-// its step, VU->T (row 1) adds it; a failed solve adds one to that row
-static void solve(ThermoYImpl const& m, torch::Tensor T, torch::Tensor& out,
-                  int row, std::function<at::Tensor(at::Tensor const&)> step) {
-  auto next = [&] { return row == 2 ? T - step(T) : T + step(T); };
+namespace {
+//! Tensor form of h2diss_scalar::Bracket / bracketed_step (same rules, per
+//! cell).
+struct Bracket {
+  explicit Bracket(torch::Tensor const& T)
+      : lo(torch::zeros_like(T)),
+        hi(torch::full_like(T, INFINITY)),
+        dx(torch::full_like(T, INFINITY)),
+        dxold(torch::full_like(T, INFINITY)),
+        done(torch::zeros_like(T, T.options().dtype(torch::kBool))) {}
+  //! the next T: Tn except in cells already converged to ftol, which are
+  //! frozen (the per-cell exit of the fused kernels; iterating a converged
+  //! cell would bisect on roundoff-level steps)
+  torch::Tensor step(torch::Tensor const& T, torch::Tensor const& Tn,
+                     double ftol) {
+    auto Tnew = torch::where(done, T, Tn);
+    done = done | ((1. - T / Tnew).abs() < ftol);
+    return Tnew;
+  }
+  torch::Tensor lo, hi, dx, dxold, done;
+};
+
+torch::Tensor bracketed_step(torch::Tensor const& T, torch::Tensor const& g,
+                             torch::Tensor const& dgdT, Bracket& b) {
+  auto Tn = T + g / dgdT;
+  auto live = torch::isfinite(g) & (g != 0.);
+  b.lo = torch::where(live & (g > 0.), T, b.lo);
+  b.hi = torch::where(live & (g < 0.), T, b.hi);
+  auto closed = torch::isfinite(b.hi);
+  auto bad = ~((Tn >= b.lo) & (Tn <= b.hi)) |
+             (closed & (2. * (Tn - T).abs() > b.dxold));
+  auto bisect = torch::where(closed, 0.5 * (b.lo + b.hi), 2. * T);
+  auto Tout = torch::where(live & bad, bisect, Tn);
+  b.dxold = b.dx;
+  b.dx = torch::where(live, (Tout - T).abs(), b.dx);
+  return Tout;
+}
+}  // namespace
+
+// T <- next(T) into `out` as m's plan and mode say; a failed solve adds one
+// to that row (PV->T: row 2, VU->T: row 1)
+static void solve_next(ThermoYImpl const& m, torch::Tensor T,
+                       torch::Tensor& out, int row,
+                       std::function<at::Tensor(at::Tensor const&)> next_T) {
+  auto next = [&] { return next_T(T); };
   auto run = torch::ones({}, T.options().dtype(torch::kBool));
   bool exact = (row == 2 ? m.pres_plan : m.temp_plan) == SolvePlan::exact;
   bool cap = !exact && capture_active(T.device());
@@ -413,8 +471,22 @@ static void solve(ThermoYImpl const& m, torch::Tensor T, torch::Tensor& out,
   out.copy_(T);
 }
 
+// T +/- step(T) into `out` as m's plan and mode say: PV->T (row 2) subtracts
+// its step, VU->T (row 1) adds it; a failed solve adds one to that row
+static void solve(ThermoYImpl const& m, torch::Tensor T, torch::Tensor& out,
+                  int row, std::function<at::Tensor(at::Tensor const&)> step) {
+  solve_next(m, T, out, row, [&](at::Tensor const& T) {
+    return row == 2 ? T - step(T) : T + step(T);
+  });
+}
+
 void ThermoYImpl::_pres_to_temp(torch::Tensor pres, torch::Tensor ivol,
                                 torch::Tensor& out) const {
+  if (h2diss_fused_ok(options, ivol, ivol)) {
+    _pres_to_temp_fused(pres, ivol, out);
+    return;
+  }
+
   int ngas = options->vapor_ids().size();
 
   // kg/m^3 -> mol/m^3, in the compute dtype
@@ -422,6 +494,23 @@ void ThermoYImpl::_pres_to_temp(torch::Tensor pres, torch::Tensor ivol,
                       .narrow(-1, 0, ngas)
                       .clamp_min(options->gas_floor());
   auto T0 = pres / (conc_gas.sum(-1) * constants::Rgas);
+  // h2diss only, so that every other card keeps its iterates bit for bit
+  if (options->use_h2_dissociation()) {
+    Bracket br(T0);
+    solve_next(*this, T0, out, /*row=*/2, [&](torch::Tensor const& T) {
+      auto cz = eval_czh(T, conc_gas, options);
+      auto func = T * (cz * conc_gas).sum(-1) - pres / constants::Rgas;
+      auto cv_R = eval_cv_R(T, conc_gas, options);
+      auto cp_R = eval_cp_R(T, conc_gas, options);
+      // exact f' per species from the Mayer relation, inside a bracket (see
+      // the Newton note below)
+      auto czc = eval_czh_ddC(T, conc_gas, options);
+      auto dfdT =
+          (((cp_R - cv_R) * (cz + conc_gas * czc)).sqrt() * conc_gas).sum(-1);
+      return br.step(T, bracketed_step(T, -func, dfdT, br), options->ftol());
+    });
+    return;
+  }
   solve(*this, T0, out, /*row=*/2, [&](torch::Tensor const& T) {
     auto cz = eval_czh(T, conc_gas, options);
     auto func = T * (cz * conc_gas).sum(-1) - pres / constants::Rgas;
@@ -449,17 +538,213 @@ void ThermoYImpl::_cv_vol(torch::Tensor ivol, torch::Tensor temp,
 
 void ThermoYImpl::_intEng_to_temp(torch::Tensor ivol, torch::Tensor intEng,
                                   torch::Tensor& out) const {
+  if (h2diss_fused_ok(options, ivol, ivol)) {
+    _intEng_to_temp_fused(ivol, intEng, out);
+    return;
+  }
+
   // kg/m^3 -> mol/m^3, in the compute dtype
   auto t = tables_for(options, ivol);
   auto u0_sum = (ivol * t->u0).sum(-1);
   auto cv0_sum = (ivol * t->cv0).sum(-1);
   auto conc = ivol * t->inv_mu;
+  // h2diss only, so that every other card keeps its iterates bit for bit
+  if (options->use_h2_dissociation()) {
+    // start inside the NASA-9 range (see _intEng_to_temp_fused)
+    auto T0 = (intEng - u0_sum) / cv0_sum;
+    T0 = torch::where(T0 <= 0., 300., T0).clamp_max(h2diss_scalar::kTmax);
+    Bracket br(T0);
+    solve_next(*this, T0, out, /*row=*/1, [&](torch::Tensor const& T) {
+      auto u = eval_intEng_R(T, conc, options) * constants::Rgas;
+      auto cv = eval_cv_R(T, conc, options) * constants::Rgas;
+      return br.step(T,
+                     bracketed_step(T, intEng - (u * conc).sum(-1),
+                                    (cv * conc).sum(-1), br),
+                     options->ftol());
+    });
+    return;
+  }
   solve(*this, (intEng - u0_sum) / cv0_sum, out, /*row=*/1,
         [&](torch::Tensor const& T) {
           auto u = eval_intEng_R(T, conc, options) * constants::Rgas;
           auto cv = eval_cv_R(T, conc, options) * constants::Rgas;
           return (intEng - (u * conc).sum(-1)) / (cv * conc).sum(-1);
         });
+}
+
+void ThermoYImpl::_intEng_to_temp_fused(torch::Tensor ivol,
+                                        torch::Tensor intEng,
+                                        torch::Tensor& out) const {
+  // Fast path (guaranteed by h2diss_fused_ok): the ONLY gas species is the
+  // lumped h2diss "dry" at index 0, no clouds -> the torch Newton's per-species
+  // sums (u*conc).sum(-1) / (cv*conc).sum(-1) each collapse to that one column.
+  // This is the SAME math as the torch _intEng_to_temp loop, re-expressed as
+  // one scalar solve per cell: u_dry(T) = (uref0 + Tref*cref0 +
+  // e_R)*Rgas [J/mol], cv_dry(T) = cv_R*Rgas, solved for u_dry(T)*c == intEng.
+  const double nH = options->h2_diss_nH();
+  const double nHe = options->h2_diss_nHe();
+  const double uref0 = options->uref_R()[0];  // /R, T=0 ref (post offset_zero)
+  const double cref0 = options->cref_R()[0];  // /R
+  const double ftol = options->ftol();
+  const int max_iter = options->max_iter();
+  const double Rgas = constants::Rgas;
+  constexpr double kTref =
+      300.0;  // == h2diss kTref (energy-reference continuity)
+
+  // The SAME (2,3,9) coefficient block the torch path consumes, from the shared
+  // per-device cache. CPU tensor -> host data_ptr.
+  auto ab_t = h2diss_coeffs_cached(intEng);
+  const double* ab = ab_t.data_ptr<double>();
+
+  const double invmu0 = inv_mu[0].item<double>();  // mol/kg
+  const double u0_0 = u0[0].item<double>();        // J/kg  (const-cv baseline)
+  const double cv0_0 = cv0[0].item<double>();      // J/(kg K)
+
+  auto rho_t = ivol.select(-1, 0).contiguous();  // (...) kg/m^3
+  auto ie_t = intEng.contiguous();               // (...) J/m^3
+  TORCH_CHECK(out.is_contiguous() && out.scalar_type() == torch::kFloat64,
+              "_intEng_to_temp_fused: out must be contiguous float64");
+  const double* rho = rho_t.data_ptr<double>();
+  const double* eint = ie_t.data_ptr<double>();
+  double* T = out.data_ptr<double>();
+  const int64_t n = rho_t.numel();
+
+  // T0-reference hoist: s0.U/c is a model constant (all-H2 at 300 K; gated
+  // c-independent to ~1e-13 by the transcription test) -- compute ONCE per
+  // solve instead of re-speciating at kTref every Newton iteration of every
+  // cell (halves the per-iteration transcendental cost).
+  const double e0 = h2diss_scalar::e0_ref(nH, nHe, ab);
+
+  // warm start from the previous solve's T where it lay in the NASA-9 range
+  // (h2diss_scalar::seed_ok); other cells fall back to the const-cv guess.
+  auto warm_vu = named_buffers(
+      /*recurse=*/false)["warm_vu"];  // ABI: buffer dict, not a member
+  const double* warm =
+      (warm_vu.numel() == n) ? warm_vu.data_ptr<double>() : nullptr;
+
+  auto seed_t = torch::empty({n}, torch::kFloat64);
+  double* seed = seed_t.data_ptr<double>();
+  std::atomic<int64_t> nbad{0};
+  at::parallel_for(0, n, /*grain_size=*/512, [&](int64_t lo, int64_t hi) {
+    for (int64_t i = lo; i < hi; ++i) {
+      const double rho_i = rho[i];
+      const double c = rho_i * invmu0;  // mol/m^3 (dry conc)
+      const double e_tgt = eint[i];     // J/m^3
+      // const-cv cold guess, identical to the torch path
+      double Ti = (e_tgt - rho_i * u0_0) / (rho_i * cv0_0);
+      // start inside the NASA-9 range: log(T) needs T > 0, and the extrapolated
+      // U(T) is not monotone far above it
+      if (Ti <= 0.) Ti = kTref;
+      Ti = std::min(Ti, h2diss_scalar::kTmax);
+      if (warm && h2diss_scalar::seed_ok(warm[i])) Ti = warm[i];
+      h2diss_scalar::Bracket br;
+      bool ok = false;
+      for (int it = 0; it < max_iter; ++it) {
+        auto R = h2diss_scalar::eval(Ti, c, nH, nHe, ab, e0);
+        const double u = (uref0 + kTref * cref0 + R.e_R) * Rgas;  // J/mol
+        const double cv = R.cv_R * Rgas;                          // J/(mol K)
+        const double Tnew =
+            h2diss_scalar::bracketed_step(Ti, e_tgt - u * c, cv * c, br);
+        const double conv = std::fabs(1.0 - Ti / Tnew);
+        Ti = Tnew;
+        if (conv < ftol) {
+          ok = true;
+          break;
+        }
+      }
+      T[i] = Ti;
+      seed[i] = h2diss_scalar::seed_ok(Ti) ? Ti : NAN;
+      if (!ok) nbad.fetch_add(1, std::memory_order_relaxed);
+    }
+  });
+  if (nbad.load() > 0) {
+    TORCH_WARN("ThermoYImpl::_intEng_to_temp_fused: ", nbad.load(),
+               " cell(s) hit max_iter");
+  }
+  failures()[1].add_(nbad.load() > 0 ? 1 : 0);  // as solve(): one per call
+  warm_vu.resize_({n});
+  warm_vu.copy_(seed_t);
+}
+
+void ThermoYImpl::_pres_to_temp_fused(torch::Tensor pres, torch::Tensor ivol,
+                                      torch::Tensor& out) const {
+  // Fast path (per h2diss_fused_ok): one gas species (the lumped h2diss
+  // "dry"), no clouds -> the torch sums collapse to one column. Same math as
+  // the torch _pres_to_temp loop, per cell: f(T) = T*cz*c - P/R, with the
+  // exact Newton step T -= f / f', f' = (cz + T dcz/dT)*c recovered from the
+  // Mayer relation cp-cv = (z+T z_T)^2/(z+c z_c), inside a bracket (see
+  // h2diss_scalar::bracketed_step). PV->T needs no energy reference.
+  const double nH = options->h2_diss_nH();
+  const double nHe = options->h2_diss_nHe();
+  const double gas_floor = options->gas_floor();
+  const double ftol = options->ftol();
+  const int max_iter = options->max_iter();
+  const double Rgas = constants::Rgas;
+
+  auto ab_t = h2diss_coeffs_cached(pres);
+  const double* ab = ab_t.data_ptr<double>();
+  const double invmu0 = inv_mu[0].item<double>();  // mol/kg
+
+  auto rho_t = ivol.select(-1, 0).contiguous();  // (...) kg/m^3
+  auto p_t = pres.contiguous();                  // (...) Pa
+  TORCH_CHECK(out.is_contiguous() && out.scalar_type() == torch::kFloat64,
+              "_pres_to_temp_fused: out must be contiguous float64");
+  const double* rho = rho_t.data_ptr<double>();
+  const double* pp = p_t.data_ptr<double>();
+  double* T = out.data_ptr<double>();
+  const int64_t n = rho_t.numel();
+
+  const double e0 = h2diss_scalar::e0_ref(nH, nHe, ab);  // T0 hoist (see VU->T)
+
+  // warm start (see _intEng_to_temp_fused): consecutive PV->T solves are the
+  // L/R face states of the same faces -- the previous answer is 1-2 Newton
+  // iterations away. Seeds outside h2diss_scalar::seed_ok are not used.
+  auto warm_pv = named_buffers(
+      /*recurse=*/false)["warm_pv"];  // ABI: buffer dict, not a member
+  const double* warm =
+      (warm_pv.numel() == n) ? warm_pv.data_ptr<double>() : nullptr;
+
+  auto seed_t = torch::empty({n}, torch::kFloat64);
+  double* seed = seed_t.data_ptr<double>();
+  std::atomic<int64_t> nbad{0};
+  at::parallel_for(0, n, /*grain_size=*/512, [&](int64_t lo, int64_t hi) {
+    for (int64_t i = lo; i < hi; ++i) {
+      const double c =
+          std::max(rho[i] * invmu0, gas_floor);  // mol/m^3 (dry gas conc)
+      const double P = pp[i];
+      // ideal-gas guess (exact when cz==1), capped like the VU->T cold guess
+      double Ti = std::min(P / (c * Rgas), h2diss_scalar::kTmax);
+      if (warm && h2diss_scalar::seed_ok(warm[i])) Ti = warm[i];
+      h2diss_scalar::Bracket br;
+      bool ok = false;
+      for (int it = 0; it < max_iter; ++it) {
+        auto R = h2diss_scalar::eval(Ti, c, nH, nHe, ab, e0);
+        const double func = Ti * R.cz * c - P / Rgas;
+        // exact f'/c = cz + T dcz/dT = sqrt((cp_R - cv_R)(cz + c dcz/dc)) by
+        // the Mayer relation; (cp_R - cv_R) alone over-damps the step and
+        // converges only linearly in the dissociating band
+        const double dfdT =
+            std::sqrt((R.cp_R - R.cv_R) * (R.cz + c * R.cz_ddC)) * c;
+        const double Tnew = h2diss_scalar::bracketed_step(Ti, -func, dfdT, br);
+        const double conv = std::fabs(1.0 - Ti / Tnew);
+        Ti = Tnew;
+        if (conv < ftol) {
+          ok = true;
+          break;
+        }
+      }
+      T[i] = Ti;
+      seed[i] = h2diss_scalar::seed_ok(Ti) ? Ti : NAN;
+      if (!ok) nbad.fetch_add(1, std::memory_order_relaxed);
+    }
+  });
+  if (nbad.load() > 0) {
+    TORCH_WARN("ThermoYImpl::_pres_to_temp_fused: ", nbad.load(),
+               " cell(s) hit max_iter");
+  }
+  failures()[2].add_(nbad.load() > 0 ? 1 : 0);  // as solve(): one per call
+  warm_pv.resize_({n});
+  warm_pv.copy_(seed_t);
 }
 
 void ThermoYImpl::_temp_to_pres(torch::Tensor ivol, torch::Tensor temp,
